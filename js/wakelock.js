@@ -203,6 +203,18 @@
       requestLock();
     });
 
+    // Chrome может потребовать жест пользователя для выдачи лока —
+    // повторяем запрос по первому касанию/клику/нажатию клавиши
+    ["pointerdown", "click", "keydown", "touchstart"].forEach(function (event) {
+      document.addEventListener(
+        event,
+        function () {
+          requestLock();
+        },
+        { passive: true }
+      );
+    });
+
     // Таймер-подстраховщик: лок мог быть потерян без события release
     setInterval(function () {
       if (document.hidden) return;

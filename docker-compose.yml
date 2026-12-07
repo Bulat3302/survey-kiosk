@@ -4,14 +4,25 @@ services:
     image: survey-kiosk:latest
     container_name: survey-kiosk
     ports:
-      # Сайт доступен на http://localhost:8080
-      # Порт хоста можно поменять: "80:80", "3000:80" и т.д.
+      # HTTP. Если в ./certs лежит сертификат — этот порт перенаправляет на HTTPS.
       - "8080:80"
+      # HTTPS. Пока сертификата нет, порт просто не отвечает.
+      # В контуре можно использовать стандартный порт: "443:443"
+      - "8443:443"
+    volumes:
+      # Сертификат и ключ: ./certs/fullchain.pem и ./certs/privkey.pem
+      # (или любые *.crt / *.key — см. docker-entrypoint.d/50-tls.sh)
+      - ./certs:/etc/nginx/certs:ro
+    environment:
+      # Внешний порт HTTPS — нужен только для редиректа с HTTP.
+      # Если проброшен стандартный 443, оставьте пустым: HTTPS_PORT=""
+      HTTPS_PORT: "${HTTPS_PORT:-8443}"
     depends_on:
       - api
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/"]
+      # Служебный эндпоинт, не подверженный редиректу на HTTPS
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/_health"]
       interval: 30s
       timeout: 3s
       retries: 3
