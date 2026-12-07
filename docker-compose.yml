@@ -1,17 +1,4 @@
 services:
-  # Подготовка TLS-сертификата: берёт ./certs (если есть) либо генерирует
-  # самоподписанный. Отрабатывает один раз и завершается.
-  tls-init:
-    build: ./tls
-    image: survey-tls-init:latest
-    container_name: survey-tls-init
-    volumes:
-      # Сертификат организации (если положили): ./certs/server.crt + server.key
-      - ./certs:/certs:ro
-      # Общий том: сертификат для nginx и api
-      - tls:/tls
-    restart: "no"
-
   survey-kiosk:
     build: .
     image: survey-kiosk:latest
@@ -20,12 +7,10 @@ services:
     ports:
       - "443:443"
     volumes:
-      - tls:/etc/nginx/certs:ro
+      # Сертификат и ключ (обязательно): ./certs/server.crt + server.key
+      - ./certs:/etc/nginx/certs:ro
     depends_on:
-      tls-init:
-        condition: service_completed_successfully
-      api:
-        condition: service_started
+      - api
     restart: unless-stopped
     healthcheck:
       # Проверка по HTTPS; сертификат может быть самоподписанным
@@ -60,16 +45,11 @@ services:
     volumes:
       # Принятые анкеты: ./data/answers.jsonl
       - ./data:/data
-      - tls:/tls:ro
-    depends_on:
-      tls-init:
-        condition: service_completed_successfully
+      # Тот же сертификат для внутреннего HTTPS
+      - ./certs:/tls:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import ssl,urllib.request; ctx=ssl._create_unverified_context(); exit(0 if urllib.request.urlopen('https://localhost/health', context=ctx).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
-
-volumes:
-  tls:
