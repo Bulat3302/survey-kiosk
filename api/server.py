@@ -17,7 +17,11 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-PORT = int(os.environ.get("PORT", "3000"))
+PORT = int(os.environ.get("PORT", "443"))
+# HTTPS: сертификат и ключ готовит сервис tls-init (общий том /tls).
+# Если файлов нет — сервер поднимется по HTTP (только для отладки вне compose).
+TLS_CERT = os.environ.get("TLS_CERT", "")
+TLS_KEY = os.environ.get("TLS_KEY", "")
 API_KEY = os.environ.get("API_KEY", "")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DATA_FILE = os.path.join(DATA_DIR, "answers.jsonl")
@@ -389,5 +393,15 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"Answers webhook listening on :{PORT}", flush=True)
+
+    scheme = "http"
+    if TLS_CERT and TLS_KEY and os.path.exists(TLS_CERT) and os.path.exists(TLS_KEY):
+        import ssl
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(TLS_CERT, TLS_KEY)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+
+    print(f"Answers webhook listening on {scheme}://0.0.0.0:{PORT}", flush=True)
     server.serve_forever()

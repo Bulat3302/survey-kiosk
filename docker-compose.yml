@@ -1,41 +1,56 @@
 services:
+  # Подготовка TLS-сертификата: берёт ./certs (если есть) либо генерирует
+  # самоподписанный. Отрабатывает один раз и завершается.
+  tls-init:
+    build: ./tls
+    image: survey-tls-init:latest
+    container_name: survey-tls-init
+    volumes:
+      # Сертификат организации (если положили): ./certs/server.crt + server.key
+      - ./certs:/certs:ro
+      # Общий том: сертификат для nginx и api
+      - tls:/tls
+    restart: "no"
+
   survey-kiosk:
     build: .
     image: survey-kiosk:latest
     container_name: survey-kiosk
+    # Наружу открыт только HTTPS
     ports:
-      # HTTP. Если в ./certs лежит сертификат — этот порт перенаправляет на HTTPS.
-      - "8080:80"
-      # HTTPS. Пока сертификата нет, порт просто не отвечает.
-      # В контуре можно использовать стандартный порт: "443:443"
-      - "8443:443"
+      - "443:443"
     volumes:
-      # Сертификат и ключ: ./certs/fullchain.pem и ./certs/privkey.pem
-      # (или любые *.crt / *.key — см. docker-entrypoint.d/50-tls.sh)
-      - ./certs:/etc/nginx/certs:ro
-    environment:
-      # Внешний порт HTTPS — нужен только для редиректа с HTTP.
-      # Если проброшен стандартный 443, оставьте пустым: HTTPS_PORT=""
-      HTTPS_PORT: "${HTTPS_PORT:-8443}"
+      - tls:/etc/nginx/certs:ro
     depends_on:
-      - api
+      tls-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
     restart: unless-stopped
     healthcheck:
-      # Служебный эндпоинт, не подверженный редиректу на HTTPS
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/_health"]
+      # Проверка по HTTPS; сертификат может быть самоподписанным
+      test: ["CMD", "wget", "--no-check-certificate", "-q", "-O", "/dev/null", "https://localhost/_health"]
       interval: 30s
       timeout: 3s
       retries: 3
 
   api:
     build: ./api
+    image: survey-answers-api:latest
     container_name: survey-answers-api
     # Работаем под обычным пользователем (по умолчанию uid 1000),
     # чтобы файлы ответов в ./data принадлежали вам, а не root
     # (иначе их не удалить без sudo). При необходимости задайте
     # свои значения: UID=1000 GID=1000 docker compose up -d
     user: "${UID:-1000}:${GID:-1000}"
+    # Позволяет обычному пользователю слушать порт 443 (< 1024)
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
     environment:
+      PORT: "443"
+      # Сервер api тоже работает по HTTPS — тем же сертификатом
+      TLS_CERT: /tls/server.crt
+      TLS_KEY: /tls/server.key
       # API-ключ для вебхука берётся из файла .env рядом с этим файлом;
       # сам .env в гит не попадает (см. .gitignore). Образец — .env.example.
       API_KEY: "${API_KEY:?Задайте API_KEY в файле .env}"
@@ -45,9 +60,16 @@ services:
     volumes:
       # Принятые анкеты: ./data/answers.jsonl
       - ./data:/data
+      - tls:/tls:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; exit(0 if urllib.request.urlopen('http://localhost:3000/health').status == 200 else 1)"]
+      test: ["CMD", "python", "-c", "import ssl,urllib.request; ctx=ssl._create_unverified_context(); exit(0 if urllib.request.urlopen('https://localhost/health', context=ctx).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+volumes:
+  tls:
