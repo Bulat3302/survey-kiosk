@@ -6,24 +6,10 @@ services:
     container_name: survey-vault
     cap_add:
       - IPC_LOCK
-    environment:
-      VAULT_LOCAL_CONFIG: |
-        storage "raft" {
-          path = "/vault/data"
-          node_id = "node1"
-        }
-        listener "tcp" {
-          address = "0.0.0.0:8200"
-          tls_cert_file = "/vault/certs/server.crt"
-          tls_key_file = "/vault/certs/server.key"
-          tls_min_version = "tls12"
-        }
-        api_addr = "https://vault:8200"
-        # Raft требует адрес кластера (один узел — сам на себя)
-        cluster_addr = "https://vault:8201"
-        disable_mlock = false
-        ui = false
     volumes:
+      # Наш конфиг подменяет встроенный config.hcl образа
+      # (иначе их листенеры конфликтуют: 0.0.0.0:8200 vs 127.0.0.1:8200)
+      - ./vault-config.hcl:/vault/config/config.hcl:ro
       # Каталог создаётся на хосте заранее: mkdir -p vault-data && sudo chown -R 100:1000 vault-data
       - ./vault-data:/vault/data
       - ./certs:/vault/certs:ro
