@@ -37,7 +37,7 @@ docker exec -it survey-vault vault status            # Sealed: false
 
 ```bash
 cp .env.example .env
-nano .env    # VAULT_ADDR=https://vault:8200, VAULT_ROLE_ID=<из шага 2>
+nano .env    # VAULT_ADDR=http://vault:8200 (пока нет сертификата), VAULT_ROLE_ID=<из шага 2>
 ```
 
 ### 4. Запуск

@@ -20,8 +20,7 @@ if [ -z "$ROOT_TOKEN" ]; then
     exit 1
 fi
 
-export VAULT_ADDR="${VAULT_ADDR:-https://127.0.0.1:8200}"
-export VAULT_SKIP_VERIFY=true
+export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
 
 v() { vault "$@"; }
 
