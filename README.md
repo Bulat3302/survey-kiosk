@@ -20,6 +20,7 @@ mkdir -p data certs
 ### 2. Vault — настройка один раз
 
 ```bash
+mkdir -p vault-data && sudo chown -R 100:1000 vault-data
 docker compose up -d vault
 docker exec -it survey-vault vault operator init
 # → 5 unseal-ключей и root-токен. СОХРАНИТЕ ИХ ВНЕ ВМ — без них Vault

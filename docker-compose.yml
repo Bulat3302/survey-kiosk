@@ -24,7 +24,8 @@ services:
         disable_mlock = false
         ui = false
     volumes:
-      - vault-data:/vault/data
+      # Каталог создаётся на хосте заранее: mkdir -p vault-data && sudo chown -R 100:1000 vault-data
+      - ./vault-data:/vault/data
       - ./certs:/vault/certs:ro
     ports:
       # Наружу НЕ публикуется: только с localhost ВМ и из Docker-сети
@@ -104,6 +105,3 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-
-volumes:
-  vault-data:
