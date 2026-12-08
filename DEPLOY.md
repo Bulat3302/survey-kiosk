@@ -82,15 +82,34 @@ cd ~/survey-kiosk
 ```
 
 1. **Ссылка на опрос** — менять не обязательно: её можно поменять позже на странице настроек `/setting/`. Запасная ссылка лежит в `js/config.js` (`SURVEY_URL`).
-2. **Ключи** — создайте файл `.env` из образца и впишите `API_KEY` (пароль вебхука) и `ADMIN_TOKEN` (пароль страницы настроек):
+2. **Секреты — в Vault, не в `.env`.** На сервере Vault администратор один раз выполняет:
+
+```bash
+vault secrets enable -path=secret kv-v2
+vault kv put secret/survey-kiosk API_KEY=<ключ> ADMIN_TOKEN=<токен>
+#   ключи генерируются: openssl rand -hex 24
+
+vault policy write survey-kiosk - <<'EOF'
+path "secret/data/survey-kiosk" {
+  capabilities = ["read"]
+}
+EOF
+
+vault write auth/approle/role/survey-kiosk \
+  token_policies=survey-kiosk token_ttl=24h token_max_ttl=720h
+
+vault read -field=role_id auth/approle/role/survey-kiosk/role-id     # → VAULT_ROLE_ID
+vault write -f auth/approle/role/survey-kiosk/secret-id              # → VAULT_SECRET_ID
+```
+
+На ВМ стойки заполните `.env` только параметрами подключения к Vault:
 
 ```bash
 cp .env.example .env
-openssl rand -hex 24      # сгенерировать ключ
-nano .env                 # вписать ключи в строки API_KEY=... и ADMIN_TOKEN=...
+nano .env   # VAULT_ADDR, VAULT_ROLE_ID, VAULT_SECRET_ID (secret_id в git не попадает)
 ```
 
-(Значение `API_KEY` впишите и в `.env`, и в форму интеграции у сервиса опросов — они должны совпадать. `ADMIN_TOKEN` нужен для входа на `https://<адрес>/setting/`.)
+Если Vault недоступен, контейнер `survey-answers-api` не стартует (fail-closed) и пишет причину в логи — это штатное поведение. Значение `API_KEY` в форме интеграции сервиса опросов должно совпадать с тем, что лежит в Vault; `ADMIN_TOKEN` нужен для входа на `https://<адрес>/setting/`.
 
 3. Порт по умолчанию — **443** (`"443:443"` в `docker-compose.yml`). Если 443 на сервере занят другим сервисом, пробросьте другой внешний порт, например `"8443:443"`, и открывайте `https://<адрес>:8443/`.
 4. **Папку данных создайте сами до первого запуска** — иначе её создаст Docker от имени root, и файлы ответов нельзя будет удалить без sudo:
@@ -159,7 +178,7 @@ sudo ufw allow 443/tcp
 |---|---|
 | Название | любое, например «Стойка опроса» |
 | URL | `https://<адрес-сервера>/api/answers` |
-| API ключ | значение `API_KEY` из файла `.env` |
+| API ключ | значение `API_KEY` из Vault (путь `secret/survey-kiosk`) |
 
 Сервис будет присылать анкеты POST-запросом; наш приёмник принимает ключ из заголовка `X-API-Key`, `Authorization: Bearer`, параметра `?key=` или полей `key`/`api_key` в теле — подойдёт любой способ, которым сервис его передаёт.
 

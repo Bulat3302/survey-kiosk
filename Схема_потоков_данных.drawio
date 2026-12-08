@@ -42,6 +42,9 @@
         <mxCell id="platform" value="Платформа опросов&lt;br&gt;forms.hr.alabuga.digital" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="1470" y="90" width="160" height="70" as="geometry" />
         </mxCell>
+        <mxCell id="vault" value="Vault (HashiCorp)&lt;br&gt;секреты · HTTPS :8200" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1470" y="210" width="160" height="60" as="geometry" />
+        </mxCell>
         <mxCell id="storage" value="Хранилище вложений&lt;br&gt;storage.hr.alabuga.digital" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="1470" y="320" width="160" height="70" as="geometry" />
         </mxCell>
@@ -148,8 +151,17 @@
             </Array>
           </mxGeometry>
         </mxCell>
+        <mxCell id="f16" value="16 HTTPS :8200 секреты (AppRole)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;fontSize=10;labelBackgroundColor=#F5F5F5;strokeColor=#333333;" edge="1" parent="1" source="api" target="vault">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="805" y="300" />
+              <mxPoint x="805" y="240" />
+              <mxPoint x="1470" y="240" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
 
-        <mxCell id="note" value="Весь веб-обмен — HTTPS, порт 443. Исключения: 8 — резервная связь (нужен публичный сертификат), 11 — SSH :22, 15 — syslog over TLS :6514." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=10;fontColor=#333333;" vertex="1" parent="1">
+        <mxCell id="note" value="Весь веб-обмен — HTTPS, порт 443. Исключения: 8 — резервная связь (нужен публичный сертификат), 11 — SSH :22, 15 — syslog over TLS :6514, 16 — секреты из Vault :8200." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=10;fontColor=#333333;" vertex="1" parent="1">
           <mxGeometry x="60" y="780" width="1000" height="30" as="geometry" />
         </mxCell>
       </root>

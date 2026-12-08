@@ -10,6 +10,8 @@ import hmac
 import json
 import os
 import re
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,11 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("PORT", "443"))
-# HTTPS: сертификат и ключ готовит сервис tls-init (общий том /tls).
+# HTTPS: сертификат монтируется из ./certs (certs/server.crt + server.key).
 # Если файлов нет — сервер поднимется по HTTP (только для отладки вне compose).
 TLS_CERT = os.environ.get("TLS_CERT", "")
 TLS_KEY = os.environ.get("TLS_KEY", "")
-API_KEY = os.environ.get("API_KEY", "")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DATA_FILE = os.path.join(DATA_DIR, "answers.jsonl")
 
@@ -30,9 +31,22 @@ DATA_FILE = os.path.join(DATA_DIR, "answers.jsonl")
 FORMS_API = os.environ.get("FORMS_API_BASE", "https://forms.hr.alabuga.digital/api")
 FORM_UUID = os.environ.get("FORM_UUID", "ffca186d-804c-4245-874c-434581a59d96")
 
-# Токен для страницы настроек /setting/ (задаётся в .env)
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+# --- Vault: секреты не лежат в .env, а запрашиваются у HashiCorp Vault ---
+VAULT_ADDR = os.environ.get("VAULT_ADDR", "").rstrip("/")
+VAULT_ROLE_ID = os.environ.get("VAULT_ROLE_ID", "")
+VAULT_SECRET_ID = os.environ.get("VAULT_SECRET_ID", "")
+VAULT_SECRET_PATH = os.environ.get("VAULT_SECRET_PATH", "secret/data/survey-kiosk")
+# Внутренний контур: Vault с самоподписанным сертификатом
+VAULT_INSECURE = os.environ.get("VAULT_INSECURE", "1") == "1"
+VAULT_TIMEOUT = float(os.environ.get("VAULT_TIMEOUT", "10"))
+# Интервал продления токена Vault, секунд
+VAULT_RENEW_INTERVAL = int(os.environ.get("VAULT_RENEW_INTERVAL", "300"))
+
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+
+# Секреты заполняются при старте: из Vault (AppRole) либо из окружения (dev).
+API_KEY = ""
+ADMIN_TOKEN = ""
 
 
 def extract_key(path, headers, body):
@@ -102,6 +116,84 @@ def save_config(form_url, uuid):
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump({"form_url": form_url, "uuid": uuid}, f, ensure_ascii=False)
+
+
+# ================= Vault =================
+
+def _vault_request(method, path, token=None, body=None):
+    """Запрос к Vault API. Возвращает разобранный JSON-ответ."""
+    url = f"{VAULT_ADDR}/v1/{path.lstrip('/')}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("X-Vault-Token", token)
+    kwargs = {"timeout": VAULT_TIMEOUT}
+    if VAULT_INSECURE:
+        kwargs["context"] = ssl._create_unverified_context()
+    with urllib.request.urlopen(req, **kwargs) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def vault_login():
+    """AppRole: role_id + secret_id → клиентский токен с TTL."""
+    resp = _vault_request("POST", "auth/approle/login", body={
+        "role_id": VAULT_ROLE_ID,
+        "secret_id": VAULT_SECRET_ID,
+    })
+    return (resp.get("auth") or {}).get("client_token") or ""
+
+
+def vault_read_secret(token):
+    """Чтение секрета KV v2: {"data": {"data": {...}}}."""
+    resp = _vault_request("GET", VAULT_SECRET_PATH, token=token)
+    return (resp.get("data") or {}).get("data") or {}
+
+
+def _renew_loop(state):
+    """Фон: продление токена; при неудаче — повторный вход по AppRole."""
+    while True:
+        time.sleep(VAULT_RENEW_INTERVAL)
+        try:
+            resp = _vault_request("POST", "auth/token/renew-self", token=state["token"])
+            state["token"] = (resp.get("auth") or {}).get("client_token") or state["token"]
+        except Exception:
+            try:
+                state["token"] = vault_login()
+            except Exception:
+                pass
+
+
+def load_secrets():
+    """(api_key, admin_token). Vault обязателен в контуре (fail-closed)."""
+    if not VAULT_ADDR:
+        # Dev-фолбэк: переменные окружения (в git ничего не попадает)
+        api_key = os.environ.get("API_KEY", "")
+        admin_token = os.environ.get("ADMIN_TOKEN", "")
+        if not api_key or not admin_token:
+            print("WARN: Vault не настроен и API_KEY/ADMIN_TOKEN не заданы — "
+                  "вебхук и /setting/ недоступны", flush=True)
+        return api_key, admin_token
+
+    try:
+        token = vault_login()
+        if not token:
+            raise RuntimeError("пустой токен (проверьте role_id/secret_id)")
+        data = vault_read_secret(token)
+        api_key = data.get("API_KEY") or data.get("api_key") or ""
+        admin_token = data.get("ADMIN_TOKEN") or data.get("admin_token") or ""
+        if not api_key or not admin_token:
+            raise RuntimeError(f"в {VAULT_SECRET_PATH} нет API_KEY/ADMIN_TOKEN")
+    except Exception as e:
+        # Fail-closed: без секретов сервис не поднимается
+        print(f"Vault: не удалось получить секреты: {e}", flush=True)
+        raise SystemExit(1)
+
+    state = {"token": token}
+    threading.Thread(target=_renew_loop, args=(state,), daemon=True).start()
+    print(f"Vault: секреты получены из {VAULT_SECRET_PATH} (AppRole)", flush=True)
+    return api_key, admin_token
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -392,12 +484,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    API_KEY, ADMIN_TOKEN = load_secrets()
+
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
 
     scheme = "http"
     if TLS_CERT and TLS_KEY and os.path.exists(TLS_CERT) and os.path.exists(TLS_KEY):
-        import ssl
-
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(TLS_CERT, TLS_KEY)
         server.socket = ctx.wrap_socket(server.socket, server_side=True)

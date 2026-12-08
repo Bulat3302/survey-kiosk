@@ -36,11 +36,18 @@ services:
       # Сервер api тоже работает по HTTPS — тем же сертификатом
       TLS_CERT: /tls/server.crt
       TLS_KEY: /tls/server.key
-      # API-ключ для вебхука берётся из файла .env рядом с этим файлом;
-      # сам .env в гит не попадает (см. .gitignore). Образец — .env.example.
-      API_KEY: "${API_KEY:?Задайте API_KEY в файле .env}"
-      # Токен для страницы настроек /setting/
-      ADMIN_TOKEN: "${ADMIN_TOKEN:?Задайте ADMIN_TOKEN в файле .env}"
+      # --- Секреты хранятся в HashiCorp Vault, а не в .env ---
+      # Подключение к Vault (AppRole): role_id/secret_id выдаёт администратор Vault.
+      # VAULT_SECRET_ID — секрет развёртывания: передаётся при деплое, в git не попадает.
+      VAULT_ADDR: "${VAULT_ADDR:-}"
+      VAULT_ROLE_ID: "${VAULT_ROLE_ID:-}"
+      VAULT_SECRET_ID: "${VAULT_SECRET_ID:-}"
+      VAULT_SECRET_PATH: "${VAULT_SECRET_PATH:-secret/data/survey-kiosk}"
+      # Внутренний контур: Vault с самоподписанным сертификатом
+      VAULT_INSECURE: "${VAULT_INSECURE:-1}"
+      # Dev-фолбэк без Vault (действует только при пустом VAULT_ADDR):
+      API_KEY: "${API_KEY:-}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       DATA_DIR: /data
     volumes:
       # Принятые анкеты: ./data/answers.jsonl
