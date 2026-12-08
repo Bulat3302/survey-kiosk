@@ -33,35 +33,53 @@ chmod 600 certs/server.key
 ./make-cert.sh 212.22.78.162    # адрес стойки; без аргумента — CN=survey-kiosk
 ```
 
-### 3. Секреты в Vault
+### 3. Vault (секреты)
 
-Секреты не лежат в `.env` — они в HashiCorp Vault. На сервере Vault администратор один раз выполняет:
+Секреты (`API_KEY`, `ADMIN_TOKEN`) хранятся в **self-contained Vault на этой же ВМ** — отдельная ВМ и внешние KMS/HSM недоступны, риск зафиксирован в [docs/adr/0001-self-contained-vault.md](docs/adr/0001-self-contained-vault.md).
+
+**3.1. Первый запуск Vault: init и unseal**
 
 ```bash
-vault secrets enable -path=secret kv-v2
-vault kv put secret/survey-kiosk API_KEY=<ключ> ADMIN_TOKEN=<токен>
+docker compose up -d vault
+docker exec -it survey-vault vault operator init
+# → 5 unseal-ключей и root-токен. СОХРАНИТЕ ИХ ВНЕ ВМ (это единственный
+#   способ распечатать Vault после перезагрузки сервера)
 
-vault policy write survey-kiosk - <<'EOF'
-path "secret/data/survey-kiosk" {
-  capabilities = ["read"]
-}
-EOF
-
-vault write auth/approle/role/survey-kiosk \
-  token_policies=survey-kiosk token_ttl=24h token_max_ttl=720h
-
-vault read -field=role_id auth/approle/role/survey-kiosk/role-id   # → VAULT_ROLE_ID
-vault write -f auth/approle/role/survey-kiosk/secret-id            # → VAULT_SECRET_ID
+docker exec -it survey-vault vault operator unseal   # повторить 3 раза,
+                                                     # разными ключами
+docker exec -it survey-vault vault status            # Sealed: false
 ```
 
-Затем на ВМ стойки заполните `.env` параметрами подключения к Vault:
+**3.2. Настройка секретов, политики и роли (один раз):**
+
+```bash
+./vault-setup.sh <root-токен>
+```
+
+Скрипт создаёт KV-секрет `secret/survey-kiosk` (ключи генерируются сами), политику `survey-kiosk` (только чтение одного пути, без wildcard), роль AppRole (`token_ttl=1h`, `token_max_ttl=24h`) и печатает `ROLE_ID` + **одноразовый wrapping-токен SecretID** (живёт 5 минут).
+
+**3.3. `.env` и деплой:**
 
 ```bash
 cp .env.example .env
-nano .env     # VAULT_ADDR, VAULT_ROLE_ID, VAULT_SECRET_ID
+nano .env   # VAULT_ADDR=https://vault:8200, VAULT_ROLE_ID=<из шага 3.2>
 ```
 
-`VAULT_SECRET_ID` — секрет развёртывания: передаётся при деплое, в git не попадает.
+Wrapping-токен передаётся только в момент запуска, через tmpfs-файл, который сразу удаляется:
+
+```bash
+mkdir -p /run/survey-kiosk
+printf 'VAULT_WRAPPING_TOKEN=%s\n' "$WRAP" > /run/survey-kiosk/wrapped.env
+chmod 600 /run/survey-kiosk/wrapped.env
+docker compose --env-file /run/survey-kiosk/wrapped.env up -d --build
+rm -f /run/survey-kiosk/wrapped.env
+```
+
+Приложение при старте: unwrap SecretID → логин по AppRole → читает секрет → хранит только SHA-256-образы, токен продлевает фоново, при 403 делает повторный логин. Vault недоступен → api ждёт до 5 минут, затем завершается (fail-closed).
+
+**После перезагрузки ВМ** Vault запечатан: `docker exec -it survey-vault vault operator unseal` (3 ключа), затем `docker compose restart api`.
+
+> Локальная разработка без Vault: `docker compose up -d survey-kiosk api` (без vault) и задать `API_KEY`/`ADMIN_TOKEN` в окружении — dev-фолбэк.
 
 ### 4. Запустить
 
@@ -70,7 +88,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Оба контейнера (`survey-kiosk`, `survey-answers-api`) должны перейти в `healthy`. Если Docker Hub недоступен (ошибки TLS/таймауты) — настройте зеркало реестра или перенесите образы вручную, см. [DEPLOY.md](DEPLOY.md).
+Контейнеры `survey-kiosk` и `survey-answers-api` должны перейти в `healthy` (Vault после первого запуска нужно инициализировать и распечатать — см. шаг 3). Если Docker Hub недоступен (ошибки TLS/таймауты) — настройте зеркало реестра или перенесите образы вручную (`nginx:alpine`, `python:3.11-slim`, `hashicorp/vault:1.18`), см. [DEPLOY.md](DEPLOY.md).
 
 ### 5. Проверить
 
@@ -123,7 +141,8 @@ docker compose logs -f            # смотреть логи
 ## Частые проблемы
 
 - **Браузер пишет «Ваше подключение не защищено»** — самоподписанный сертификат: импортируйте его в доверенные (`certutil -addstore -f "ROOT" server.crt`) или оставьте флаг `--ignore-certificate-errors`.
-- **`survey-answers-api` не стартует, в логах `Vault: не удалось получить секреты`** — проверьте `VAULT_ADDR`, `VAULT_ROLE_ID`, `VAULT_SECRET_ID` в `.env` и доступность Vault. Без Vault сервис намеренно не поднимается.
+- **`survey-answers-api` не стартует, в логах `Vault: не удалось получить секреты`** — проверьте, что Vault распечатан (`docker exec -it survey-vault vault status`, поле `Sealed: false`), роль AppRole настроена (`./vault-setup.sh`), а wrapping-токен свежий (живёт 5 минут — при неудачном запуске запросите новый). Без секретов сервис намеренно не поднимается.
+- **После перезагрузки ВМ api не поднялся** — Vault запечатан: `docker exec -it survey-vault vault operator unseal` (3 раза разными ключами), затем `docker compose restart api`.
 - **nginx пишет `cannot load certificate`** — нет `certs/server.crt` и `certs/server.key` (см. шаг 2).
 - **Порт 443 занят** — в `docker-compose.yml` замените `"443:443"` на `"8443:443"` и открывайте `https://<адрес>:8443/`.
 - **После правок страница старая** — обновите `?v=` у подключений css/js в `index.html` и пересоберите.

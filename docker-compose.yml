@@ -1,4 +1,40 @@
 services:
+  # Self-contained Vault на той же ВМ (отдельная ВМ и внешние KMS/HSM
+  # недоступны — риск зафиксирован в docs/adr/0001-self-contained-vault.md).
+  vault:
+    image: hashicorp/vault:1.18
+    container_name: survey-vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_LOCAL_CONFIG: |
+        storage "raft" {
+          path = "/vault/data"
+          node_id = "node1"
+        }
+        listener "tcp" {
+          address = "0.0.0.0:8200"
+          tls_cert_file = "/vault/certs/server.crt"
+          tls_key_file = "/vault/certs/server.key"
+          tls_min_version = "tls12"
+        }
+        api_addr = "https://vault:8200"
+        disable_mlock = false
+        ui = false
+    volumes:
+      - vault-data:/vault/data
+      - ./certs:/vault/certs:ro
+    ports:
+      # Наружу НЕ публикуется: только с localhost ВМ и из Docker-сети
+      - "127.0.0.1:8200:8200"
+    restart: unless-stopped
+    healthcheck:
+      # healthy только после init + unseal (запечатанный Vault = unhealthy)
+      test: ["CMD-SHELL", "VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   survey-kiosk:
     build: .
     image: survey-kiosk:latest
@@ -36,11 +72,15 @@ services:
       # Сервер api тоже работает по HTTPS — тем же сертификатом
       TLS_CERT: /tls/server.crt
       TLS_KEY: /tls/server.key
-      # --- Секреты хранятся в HashiCorp Vault, а не в .env ---
-      # Подключение к Vault (AppRole): role_id/secret_id выдаёт администратор Vault.
-      # VAULT_SECRET_ID — секрет развёртывания: передаётся при деплое, в git не попадает.
+      # --- Секреты: self-contained Vault (AppRole + wrapped SecretID) ---
+      # В проде адрес задаётся в .env: VAULT_ADDR=https://vault:8200.
+      # Пустой VAULT_ADDR = dev-фолбэк на API_KEY/ADMIN_TOKEN из окружения.
       VAULT_ADDR: "${VAULT_ADDR:-}"
       VAULT_ROLE_ID: "${VAULT_ROLE_ID:-}"
+      # Одноразовый wrapping-токен SecretID: передаётся при деплое
+      # (--env-file на tmpfs, файл удаляется сразу). В .env его не хранить.
+      VAULT_WRAPPING_TOKEN: "${VAULT_WRAPPING_TOKEN:-}"
+      # Только локальная разработка (в проде запрещено — см. ADR)
       VAULT_SECRET_ID: "${VAULT_SECRET_ID:-}"
       VAULT_SECRET_PATH: "${VAULT_SECRET_PATH:-secret/data/survey-kiosk}"
       # Внутренний контур: Vault с самоподписанным сертификатом
@@ -54,9 +94,14 @@ services:
       - ./data:/data
       # Тот же сертификат для внутреннего HTTPS
       - ./certs:/tls:ro
+    # Зависимости от vault нет намеренно: api сам ждёт Vault при старте
+    # (до 30 попыток × 10 с) — это покрывает init+unseal при первом запуске.
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import ssl,urllib.request; ctx=ssl._create_unverified_context(); exit(0 if urllib.request.urlopen('https://localhost/health', context=ctx).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+volumes:
+  vault-data:

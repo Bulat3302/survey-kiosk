@@ -6,6 +6,9 @@
 # в теле запроса. Принятые анкеты дописываются построчно
 # в /data/answers.jsonl. Только стандартная библиотека.
 
+import atexit
+import ctypes
+import hashlib
 import hmac
 import json
 import os
@@ -31,22 +34,31 @@ DATA_FILE = os.path.join(DATA_DIR, "answers.jsonl")
 FORMS_API = os.environ.get("FORMS_API_BASE", "https://forms.hr.alabuga.digital/api")
 FORM_UUID = os.environ.get("FORM_UUID", "ffca186d-804c-4245-874c-434581a59d96")
 
-# --- Vault: секреты не лежат в .env, а запрашиваются у HashiCorp Vault ---
+# --- Vault: self-contained на этой же ВМ (см. docs/adr/0001-self-contained-vault.md) ---
 VAULT_ADDR = os.environ.get("VAULT_ADDR", "").rstrip("/")
 VAULT_ROLE_ID = os.environ.get("VAULT_ROLE_ID", "")
-VAULT_SECRET_ID = os.environ.get("VAULT_SECRET_ID", "")
+# Одноразовый wrapping-токен SecretID: доставляется доверенным процессом
+# развёртывания (tmpfs-файл 0600, удаляется сразу), живёт минуты и сгорает
+# после unwrap. В git и постоянные файлы не попадает.
+VAULT_WRAPPING_TOKEN = os.environ.get("VAULT_WRAPPING_TOKEN", "")
+# Только локальная разработка (в проде SecretID в env запрещён — см. ADR)
+VAULT_SECRET_ID_DEV = os.environ.get("VAULT_SECRET_ID", "")
 VAULT_SECRET_PATH = os.environ.get("VAULT_SECRET_PATH", "secret/data/survey-kiosk")
 # Внутренний контур: Vault с самоподписанным сертификатом
 VAULT_INSECURE = os.environ.get("VAULT_INSECURE", "1") == "1"
 VAULT_TIMEOUT = float(os.environ.get("VAULT_TIMEOUT", "10"))
 # Интервал продления токена Vault, секунд
 VAULT_RENEW_INTERVAL = int(os.environ.get("VAULT_RENEW_INTERVAL", "300"))
+# Попытки подключения к Vault при старте (пока его не распечатают)
+VAULT_STARTUP_RETRIES = int(os.environ.get("VAULT_STARTUP_RETRIES", "30"))
+VAULT_STARTUP_RETRY_DELAY = int(os.environ.get("VAULT_STARTUP_RETRY_DELAY", "10"))
 
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 
-# Секреты заполняются при старте: из Vault (AppRole) либо из окружения (dev).
-API_KEY = ""
-ADMIN_TOKEN = ""
+# Секреты в открытом виде в глобальных переменных НЕ хранятся:
+# здесь только SHA-256-образы, с которыми сверяется каждый запрос.
+API_KEY_HASH = ""
+ADMIN_TOKEN_HASH = ""
 
 
 def extract_key(path, headers, body):
@@ -120,6 +132,49 @@ def save_config(form_url, uuid):
 
 # ================= Vault =================
 
+class SecureBuf:
+    """Секрет в ctypes-буфере: mlock, нуление и munlock при уничтожении.
+
+    Не защищает от root-доступа, hardware-атак и side-channel, но снижает
+    риск утечки через swap, core dump и долгое пребывание секрета в памяти.
+    """
+
+    def __init__(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._n = len(data)
+        self._buf = ctypes.create_string_buffer(data, self._n)
+        self._locked = False
+        self._libc = None
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            if libc.mlock(ctypes.addressof(self._buf), self._n) == 0:
+                self._locked = True
+                self._libc = libc
+        except Exception:
+            pass
+
+    @property
+    def value(self):
+        return self._buf.raw[: self._n]
+
+    def destroy(self):
+        try:
+            ctypes.memset(self._buf, 0, self._n)
+            if self._locked:
+                self._libc.munlock(ctypes.addressof(self._buf), self._n)
+        except Exception:
+            pass
+        self._buf = None
+
+
+def _hash_secret(value):
+    """SHA-256-образ секрета: в памяти живёт только он, не сам секрет."""
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    return hashlib.sha256(value).hexdigest()
+
+
 def _vault_request(method, path, token=None, body=None):
     """Запрос к Vault API. Возвращает разобранный JSON-ответ."""
     url = f"{VAULT_ADDR}/v1/{path.lstrip('/')}"
@@ -136,64 +191,122 @@ def _vault_request(method, path, token=None, body=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def vault_login():
-    """AppRole: role_id + secret_id → клиентский токен с TTL."""
+def _authed_vault_request(state, method, path, body=None):
+    """Авторизованный запрос. 403 — сигнал истёкшего токена: один повторный
+    вход по AppRole и повтор операции (не падение процесса)."""
+    try:
+        return _vault_request(method, path, token=state["token"], body=body)
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            raise
+        state["token"] = vault_login(state["secret_id"])
+        return _vault_request(method, path, token=state["token"], body=body)
+
+
+def vault_unwrap_secret_id(wrapping_token):
+    """Разворачивает wrapping-токен в SecretID. Токен одноразовый: сгорает."""
+    resp = _vault_request("POST", "sys/wrapping/unwrap", token=wrapping_token)
+    return (resp.get("data") or {}).get("secret_id") or ""
+
+
+def vault_login(secret_id):
+    """AppRole: role_id + secret_id → клиентский токен с коротким TTL."""
     resp = _vault_request("POST", "auth/approle/login", body={
         "role_id": VAULT_ROLE_ID,
-        "secret_id": VAULT_SECRET_ID,
+        "secret_id": secret_id,
     })
     return (resp.get("auth") or {}).get("client_token") or ""
 
 
-def vault_read_secret(token):
-    """Чтение секрета KV v2: {"data": {"data": {...}}}."""
-    resp = _vault_request("GET", VAULT_SECRET_PATH, token=token)
-    return (resp.get("data") or {}).get("data") or {}
-
-
 def _renew_loop(state):
-    """Фон: продление токена; при неудаче — повторный вход по AppRole."""
+    """Фон: продление токена до истечения; при 403/ошибке — полный
+    повторный вход по AppRole (SecretID держится в SecureBuf до конца
+    работы процесса и нулится при завершении)."""
     while True:
         time.sleep(VAULT_RENEW_INTERVAL)
         try:
-            resp = _vault_request("POST", "auth/token/renew-self", token=state["token"])
+            resp = _authed_vault_request(state, "POST", "auth/token/renew-self")
             state["token"] = (resp.get("auth") or {}).get("client_token") or state["token"]
         except Exception:
             try:
-                state["token"] = vault_login()
+                state["token"] = vault_login(state["secret_id"].value.decode("utf-8"))
             except Exception:
                 pass
 
 
 def load_secrets():
-    """(api_key, admin_token). Vault обязателен в контуре (fail-closed)."""
+    """Возвращает (hash(API_KEY), hash(ADMIN_TOKEN)).
+
+    Контур: wrapped SecretID → unwrap → login → чтение KV → SHA-256-образы.
+    Секреты в открытом виде сразу уничтожаются; SecretID остаётся только
+    в SecureBuf для повторных логинов. Vault недоступен → fail-closed.
+    """
     if not VAULT_ADDR:
-        # Dev-фолбэк: переменные окружения (в git ничего не попадает)
+        # Dev-фолбэк без Vault (только локальная разработка)
         api_key = os.environ.get("API_KEY", "")
         admin_token = os.environ.get("ADMIN_TOKEN", "")
         if not api_key or not admin_token:
             print("WARN: Vault не настроен и API_KEY/ADMIN_TOKEN не заданы — "
                   "вебхук и /setting/ недоступны", flush=True)
-        return api_key, admin_token
+        a = SecureBuf(api_key)
+        b = SecureBuf(admin_token)
+        ha, hb = _hash_secret(a.value), _hash_secret(b.value)
+        a.destroy()
+        b.destroy()
+        return ha, hb
 
-    try:
-        token = vault_login()
-        if not token:
-            raise RuntimeError("пустой токен (проверьте role_id/secret_id)")
-        data = vault_read_secret(token)
-        api_key = data.get("API_KEY") or data.get("api_key") or ""
-        admin_token = data.get("ADMIN_TOKEN") or data.get("admin_token") or ""
-        if not api_key or not admin_token:
-            raise RuntimeError(f"в {VAULT_SECRET_PATH} нет API_KEY/ADMIN_TOKEN")
-    except Exception as e:
-        # Fail-closed: без секретов сервис не поднимается
-        print(f"Vault: не удалось получить секреты: {e}", flush=True)
-        raise SystemExit(1)
+    last_err = None
+    for attempt in range(1, VAULT_STARTUP_RETRIES + 1):
+        try:
+            # 1. SecretID: только через одноразовый wrapping-токен
+            if VAULT_WRAPPING_TOKEN:
+                sid = vault_unwrap_secret_id(VAULT_WRAPPING_TOKEN)
+                os.environ.pop("VAULT_WRAPPING_TOKEN", None)  # сгорел — забыть
+            elif VAULT_SECRET_ID_DEV:
+                sid = VAULT_SECRET_ID_DEV
+            else:
+                raise RuntimeError("нет VAULT_WRAPPING_TOKEN — нужен wrapping-токен SecretID")
 
-    state = {"token": token}
-    threading.Thread(target=_renew_loop, args=(state,), daemon=True).start()
-    print(f"Vault: секреты получены из {VAULT_SECRET_PATH} (AppRole)", flush=True)
-    return api_key, admin_token
+            sid_buf = SecureBuf(sid)
+
+            # 2. Логин по AppRole (SecretID в обычные строки не перекладываем
+            #    дольше, чем нужно для запроса)
+            token = vault_login(sid_buf.value.decode("utf-8"))
+            if not token:
+                raise RuntimeError("пустой токен (проверьте роль AppRole)")
+
+            # 3. Чтение секрета (KV v2: {"data": {"data": {...}}})
+            state = {"token": token, "secret_id": sid_buf}
+            resp = _authed_vault_request(state, "GET", VAULT_SECRET_PATH)
+            data = (resp.get("data") or {}).get("data") or resp.get("data") or {}
+            api_key = data.get("API_KEY") or data.get("api_key") or ""
+            admin_token = data.get("ADMIN_TOKEN") or data.get("admin_token") or ""
+            if not api_key or not admin_token:
+                raise RuntimeError(f"в {VAULT_SECRET_PATH} нет API_KEY/ADMIN_TOKEN")
+
+            # 4. Открытый вид секретов сразу уничтожаем — дальше только образы
+            a = SecureBuf(api_key)
+            b = SecureBuf(admin_token)
+            ha, hb = _hash_secret(a.value), _hash_secret(b.value)
+            a.destroy()
+            b.destroy()
+
+            # 5. SecretID остаётся в SecureBuf для повторных логинов (403/max_ttl),
+            #    нулится при завершении процесса
+            atexit.register(sid_buf.destroy)
+            threading.Thread(target=_renew_loop, args=(state,), daemon=True).start()
+            print(f"Vault: секреты получены из {VAULT_SECRET_PATH} (AppRole, wrapped SecretID)",
+                  flush=True)
+            return ha, hb
+        except Exception as e:
+            last_err = e
+            print(f"Vault: попытка {attempt}/{VAULT_STARTUP_RETRIES} не удалась: {e}", flush=True)
+            time.sleep(VAULT_STARTUP_RETRY_DELAY)
+
+    # Fail-closed: без секретов сервис не поднимается
+    print(f"Vault: секреты не получены после {VAULT_STARTUP_RETRIES} попыток: {last_err}",
+          flush=True)
+    raise SystemExit(1)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -222,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _admin_ok(self, body):
         token = extract_admin_token(self.path, self.headers, body)
-        if ADMIN_TOKEN and safe_equal(token, ADMIN_TOKEN):
+        if ADMIN_TOKEN_HASH and safe_equal(_hash_secret(token), ADMIN_TOKEN_HASH):
             return True
         self._send_json(401, {"ok": False, "error": "invalid admin token"})
         return False
@@ -349,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         key = extract_key(self.path, self.headers, "")
-        if not API_KEY or not safe_equal(key, API_KEY):
+        if not API_KEY_HASH or not safe_equal(_hash_secret(key), API_KEY_HASH):
             self._send_json(401, {"ok": False, "error": "invalid api key"})
             return
 
@@ -394,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
                 os.makedirs(DATA_DIR, exist_ok=True)
                 with open(DATA_FILE, "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
-                print("REPLICA ACCEPTED answers=%s" % json.dumps(answers, ensure_ascii=False)[:500], flush=True)
+                print("REPLICA ACCEPTED answers=%d" % len(answers), flush=True)
             try:
                 parsed = json.loads(body)
             except Exception:
@@ -445,16 +558,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         key = extract_key(self.path, self.headers, raw)
-        if not API_KEY or not safe_equal(key, API_KEY):
-            # Логируем отклонённый запрос целиком: видно, как именно
-            # сервис опросов передаёт ключ, и что он присылает.
+        if not API_KEY_HASH or not safe_equal(_hash_secret(key), API_KEY_HASH):
+            # Без секретного материала: только путь и имена заголовков
+            # (значения заголовков и тело могут содержать ключ — не логируем)
             print(
-                "WEBHOOK REJECTED path=%s headers=%s body=%s"
-                % (
-                    self.path,
-                    json.dumps(dict(self.headers), ensure_ascii=False),
-                    raw[:500],
-                ),
+                "WEBHOOK REJECTED path=%s header_names=%s body_len=%d"
+                % (self.path, ",".join(sorted(self.headers.keys())), len(raw)),
                 flush=True,
             )
             self._send_json(401, {"ok": False, "error": "invalid api key"})
@@ -473,7 +582,7 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(DATA_DIR, exist_ok=True)
             with open(DATA_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            print("WEBHOOK ACCEPTED body=%s" % raw[:500], flush=True)
+            print("WEBHOOK ACCEPTED body_len=%d" % len(raw), flush=True)
             self._send_json(200, {"ok": True})
             return
 
@@ -484,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    API_KEY, ADMIN_TOKEN = load_secrets()
+    API_KEY_HASH, ADMIN_TOKEN_HASH = load_secrets()
 
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
 
