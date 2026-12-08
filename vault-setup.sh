@@ -27,6 +27,7 @@ v() { vault "$@"; }
 # 1. KV v2 + секрет (ключи генерируются здесь и больше нигде не печатаются)
 v login -no-print "$ROOT_TOKEN" >/dev/null
 v secrets enable -path=secret kv-v2 2>/dev/null || true
+v auth enable approle 2>/dev/null || true
 
 API_KEY="$(openssl rand -hex 24)"
 ADMIN_TOKEN="$(openssl rand -hex 24)"
