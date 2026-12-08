@@ -19,6 +19,8 @@ services:
           tls_min_version = "tls12"
         }
         api_addr = "https://vault:8200"
+        # Raft требует адрес кластера (один узел — сам на себя)
+        cluster_addr = "https://vault:8201"
         disable_mlock = false
         ui = false
     volumes:
