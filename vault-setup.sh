@@ -31,8 +31,9 @@ v auth enable approle 2>/dev/null || true
 
 API_KEY="$(openssl rand -hex 24)"
 ADMIN_TOKEN="$(openssl rand -hex 24)"
-v kv put secret/survey-kiosk API_KEY="$API_KEY" ADMIN_TOKEN="$ADMIN_TOKEN" >/dev/null
-echo "[1/4] secret/survey-kiosk: API_KEY и ADMIN_TOKEN созданы"
+DATA_ENC_KEY="$(openssl rand -hex 32)"
+v kv put secret/survey-kiosk API_KEY="$API_KEY" ADMIN_TOKEN="$ADMIN_TOKEN" DATA_ENC_KEY="$DATA_ENC_KEY" >/dev/null
+echo "[1/4] secret/survey-kiosk: API_KEY, ADMIN_TOKEN и DATA_ENC_KEY созданы"
 
 # 2. Политика: только конкретный путь, без wildcard и без записи
 v policy write survey-kiosk - <<'EOF' >/dev/null

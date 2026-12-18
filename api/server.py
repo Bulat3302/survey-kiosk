@@ -14,6 +14,7 @@ import json
 import os
 import re
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -53,6 +54,13 @@ VAULT_RENEW_INTERVAL = int(os.environ.get("VAULT_RENEW_INTERVAL", "300"))
 VAULT_STARTUP_RETRIES = int(os.environ.get("VAULT_STARTUP_RETRIES", "30"))
 VAULT_STARTUP_RETRY_DELAY = int(os.environ.get("VAULT_STARTUP_RETRY_DELAY", "10"))
 
+# --- Шифрование архива ответов: AES-256-CBC + HMAC-SHA256 ---
+# Ключ DATA_ENC_KEY берётся из Vault (обязателен в контуре) либо из
+# окружения (dev-фолбэк). Ключ никогда не попадает в аргументы процессов:
+# openssl получает его через переменную окружения env:SK_ENC_PASS.
+DATA_ENC_KEY_DEV = os.environ.get("DATA_ENC_KEY", "")
+_ENC = {"pass": None, "hmac": None}  # заполняется в load_secrets()
+
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 
 # Секреты в открытом виде в глобальных переменных НЕ хранятся:
@@ -62,6 +70,8 @@ ADMIN_TOKEN_HASH = ""
 
 
 def extract_key(path, headers, body):
+    # Ключ принимается ТОЛЬКО из заголовков — не из URL и не из тела:
+    # токен в query-строке попадает в логи прокси и историю браузера.
     for name in ("X-Api-Key", "X-API-Key"):
         if headers.get(name):
             return headers[name]
@@ -69,17 +79,6 @@ def extract_key(path, headers, body):
     auth = headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:]
-
-    query = parse_qs(urlparse(path).query)
-    if "key" in query:
-        return query["key"][0]
-
-    try:
-        data = json.loads(body or "null")
-        if isinstance(data, dict):
-            return data.get("key") or data.get("api_key") or data.get("apiKey") or ""
-    except Exception:
-        pass
     return ""
 
 
@@ -88,15 +87,13 @@ def safe_equal(a, b):
 
 
 def extract_admin_token(path, headers, body):
+    # Токен администратора — только из заголовков (не из URL).
     for name in ("X-Admin-Token", "X-Admin-Key"):
         if headers.get(name):
             return headers[name]
     auth = headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:]
-    query = parse_qs(urlparse(path).query)
-    if "token" in query:
-        return query["token"][0]
     return ""
 
 
@@ -175,6 +172,43 @@ def _hash_secret(value):
     return hashlib.sha256(value).hexdigest()
 
 
+# ================= Шифрование архива (AES-256-CBC + HMAC-SHA256) =================
+
+_ENC_CMD = ["openssl", "enc", "-aes-256-cbc", "-a", "-A", "-salt",
+            "-pbkdf2", "-iter", "100000", "-pass", "env:SK_ENC_PASS"]
+_DEC_CMD = ["openssl", "enc", "-d", "-aes-256-cbc", "-a", "-A",
+            "-pbkdf2", "-iter", "100000", "-pass", "env:SK_ENC_PASS"]
+
+
+def _openssl(args, data):
+    # Ключ передаётся только через окружение дочернего процесса
+    # (env:SK_ENC_PASS) — в argv и в логи он не попадает.
+    env = dict(os.environ)
+    env["SK_ENC_PASS"] = _ENC["pass"]
+    proc = subprocess.run(args, input=data, capture_output=True, env=env, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError("openssl: " + proc.stderr.decode("utf-8", "replace")[:200])
+    return proc.stdout
+
+
+def seal_text(plaintext):
+    """plaintext -> 'base64:hexhmac' (шифрование + контроль целостности)."""
+    if _ENC["pass"] is None:
+        return None  # dev без DATA_ENC_KEY — пишем как есть (WARN в load_secrets)
+    ct = _openssl(_ENC_CMD, plaintext.encode("utf-8")).decode("ascii").strip()
+    mac = hmac.new(_ENC["hmac"], ct.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{ct}:{mac}"
+
+
+def open_text(sealed):
+    """'base64:hexhmac' -> plaintext; расхождение HMAC — отказ."""
+    ct, mac = sealed.rsplit(":", 1)
+    want = hmac.new(_ENC["hmac"], ct.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(mac, want):
+        raise ValueError("archive record: HMAC mismatch")
+    return _openssl(_DEC_CMD, ct.encode("ascii")).decode("utf-8")
+
+
 def _vault_request(method, path, token=None, body=None):
     """Запрос к Vault API. Возвращает разобранный JSON-ответ."""
     url = f"{VAULT_ADDR}/v1/{path.lstrip('/')}"
@@ -234,6 +268,18 @@ def _renew_loop(state):
                 pass
 
 
+def _init_enc(passphrase):
+    """Инициализация шифрования архива. Ключ держим в памяти процесса,
+    в файлы/логи/argv не пишем."""
+    if not passphrase:
+        print("WARN: DATA_ENC_KEY не задан — архив ответов НЕ шифруется (только dev)",
+              flush=True)
+        return
+    _ENC["pass"] = passphrase
+    _ENC["hmac"] = hmac.new(passphrase.encode("ascii"),
+                            b"survey-archive-hmac-v1", hashlib.sha256).digest()
+
+
 def load_secrets():
     """Возвращает (hash(API_KEY), hash(ADMIN_TOKEN)).
 
@@ -245,6 +291,7 @@ def load_secrets():
         # Dev-фолбэк без Vault (только локальная разработка)
         api_key = os.environ.get("API_KEY", "")
         admin_token = os.environ.get("ADMIN_TOKEN", "")
+        _init_enc(DATA_ENC_KEY_DEV)
         if not api_key or not admin_token:
             print("WARN: Vault не настроен и API_KEY/ADMIN_TOKEN не заданы — "
                   "вебхук и /setting/ недоступны", flush=True)
@@ -281,8 +328,13 @@ def load_secrets():
             data = (resp.get("data") or {}).get("data") or resp.get("data") or {}
             api_key = data.get("API_KEY") or data.get("api_key") or ""
             admin_token = data.get("ADMIN_TOKEN") or data.get("admin_token") or ""
+            data_enc_key = data.get("DATA_ENC_KEY") or ""
             if not api_key or not admin_token:
                 raise RuntimeError(f"в {VAULT_SECRET_PATH} нет API_KEY/ADMIN_TOKEN")
+            if not data_enc_key:
+                # Fail-closed: архив обязан шифроваться
+                raise RuntimeError(f"в {VAULT_SECRET_PATH} нет DATA_ENC_KEY")
+            _init_enc(data_enc_key)
 
             # 4. Открытый вид секретов сразу уничтожаем — дальше только образы
             a = SecureBuf(api_key)
@@ -472,6 +524,14 @@ class Handler(BaseHTTPRequestHandler):
                     answers = [json.loads(line) for line in f if line.strip()]
             except FileNotFoundError:
                 answers = []
+            # Зашифрованные записи расшифровываем на лету (по ключу из Vault)
+            for rec in answers:
+                if "enc" in rec:
+                    try:
+                        decrypted = json.loads(open_text(rec.pop("enc")))
+                        rec["data"] = decrypted.get("data", decrypted)
+                    except Exception as e:
+                        rec["data"] = {"error": "decrypt failed: %s" % e}
             self._send_json(200, {"ok": True, "answers": answers})
             return
 
@@ -498,12 +558,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": "platform unavailable"})
                 return
             if 200 <= status < 300:
-                # Ответ принят платформой — сохраняем и у себя
+                # Ответ принят платформой — сохраняем и у себя (в зашифрованном виде)
+                payload = {"source": "replica", "answers": answers}
+                sealed = seal_text(json.dumps(payload, ensure_ascii=False))
                 record = {
                     "ts": datetime.now(timezone.utc).isoformat(),
                     "ip": self.headers.get("X-Real-IP") or self.client_address[0],
-                    "data": {"source": "replica", "answers": answers},
                 }
+                if sealed:
+                    record["enc"] = sealed
+                else:
+                    record["data"] = payload
                 os.makedirs(DATA_DIR, exist_ok=True)
                 with open(DATA_FILE, "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -574,11 +639,16 @@ class Handler(BaseHTTPRequestHandler):
                 parsed = json.loads(raw)
             except Exception:
                 parsed = None
+            payload = parsed if parsed is not None else raw
+            sealed = seal_text(json.dumps({"data": payload}, ensure_ascii=False))
             record = {
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "ip": self.headers.get("X-Real-IP") or self.client_address[0],
-                "data": parsed if parsed is not None else raw,
             }
+            if sealed:
+                record["enc"] = sealed
+            else:
+                record["data"] = payload
             os.makedirs(DATA_DIR, exist_ok=True)
             with open(DATA_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
